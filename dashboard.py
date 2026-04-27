@@ -185,7 +185,7 @@ cost = hourly_cost(num_gpus, gpu_price)
 # -----------------------------------
 # HEADER
 # -----------------------------------
-st.title("LLM Serving Supervisor Demo Edition")
+st.title("LLM Serving Demo Edition")
 st.write("Latency prediction, optimization, and infrastructure planning dashboard")
 
 # -----------------------------------
