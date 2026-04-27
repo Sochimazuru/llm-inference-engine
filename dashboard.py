@@ -1,352 +1,562 @@
-import math
-import joblib
-import pandas as pd
+# dashboard.py
+# v6 Professional Beginner Edition
+
 import streamlit as st
-import plotly.express as px
+import pandas as pd
+import numpy as np
+import joblib
+import json
 
-
-MODEL_WITH_QUEUE = "models/gbt_log_with_queue.pkl"
-MODEL_NO_QUEUE = "models/gbt_log_no_queue.pkl"
-EPS = 1e-6
-
-GPU_OPTIONS = [1, 2, 4, 8]
-BATCH_OPTIONS = [1, 2, 4, 8]
-
-
-# -----------------------------------
-# PAGE
-# -----------------------------------
+# -------------------------------------------------
+# PAGE CONFIG
+# -------------------------------------------------
 st.set_page_config(
-    page_title="LLM Serving Optimizer",
+    page_title="LLM Serving Executive Dashboard",
     layout="wide"
 )
 
-# -----------------------------------
-# STYLE
-# -----------------------------------
-st.markdown("""
-<style>
-.main {
-    background-color: #0e1117;
-}
-div[data-testid="metric-container"] {
-    background-color: #1f2937;
-    padding: 15px;
-    border-radius: 12px;
-}
-</style>
-""", unsafe_allow_html=True)
-
-
-# -----------------------------------
+# -------------------------------------------------
 # LOAD MODELS
-# -----------------------------------
-@st.cache_resource
-def load_models():
-    m1 = joblib.load(MODEL_WITH_QUEUE)
-    m2 = joblib.load(MODEL_NO_QUEUE)
-    return m1, m2
+# -------------------------------------------------
+model_with_queue = joblib.load("models/gbt_log_with_queue.pkl")
+model_no_queue = joblib.load("models/gbt_log_no_queue.pkl")
 
-
-model_q, model_nq = load_models()
-
-
-# -----------------------------------
+# -------------------------------------------------
 # HELPERS
-# -----------------------------------
-def predict(model, data):
+# -------------------------------------------------
+def predict_latency(
+    prompt_tokens,
+    output_tokens,
+    queue_depth,
+    batch_size,
+    num_gpus,
+    arrival_rate,
+    with_queue=True
+):
 
-    df = pd.DataFrame([data])
+    total_tokens = prompt_tokens + output_tokens
+    tokens_per_gpu = total_tokens / max(num_gpus, 1)
+    load_per_gpu = arrival_rate / max(num_gpus, 1)
+    queue_per_batch = queue_depth / max(batch_size, 1)
+    gpu_batch_capacity = num_gpus * batch_size
+    output_per_batch = output_tokens / max(batch_size, 1)
 
-    pred_log = model.predict(df)[0]
+    if with_queue:
 
-    pred = math.exp(pred_log) - EPS
+        cols = [
+            "prompt_tokens",
+            "output_tokens",
+            "queue_depth",
+            "batch_size",
+            "num_gpus",
+            "arrival_rate",
+            "total_tokens",
+            "tokens_per_gpu",
+            "load_per_gpu",
+            "queue_per_batch",
+            "gpu_batch_capacity",
+            "output_per_batch"
+        ]
 
-    return max(pred, 0.0)
+        vals = [[
+            prompt_tokens,
+            output_tokens,
+            queue_depth,
+            batch_size,
+            num_gpus,
+            arrival_rate,
+            total_tokens,
+            tokens_per_gpu,
+            load_per_gpu,
+            queue_per_batch,
+            gpu_batch_capacity,
+            output_per_batch
+        ]]
 
+        model = model_with_queue
 
-def ttft(lat, p, o):
+    else:
 
-    total = p + o
+        cols = [
+            "prompt_tokens",
+            "output_tokens",
+            "batch_size",
+            "num_gpus",
+            "arrival_rate",
+            "total_tokens",
+            "tokens_per_gpu",
+            "load_per_gpu",
+            "gpu_batch_capacity",
+            "output_per_batch"
+        ]
 
-    if total <= 0:
-        return lat * 0.5
+        vals = [[
+            prompt_tokens,
+            output_tokens,
+            batch_size,
+            num_gpus,
+            arrival_rate,
+            total_tokens,
+            tokens_per_gpu,
+            load_per_gpu,
+            gpu_batch_capacity,
+            output_per_batch
+        ]]
 
-    ratio = p / total
+        model = model_no_queue
 
-    return lat * max(0.15, min(0.85, ratio))
+    X = pd.DataFrame(vals, columns=cols)
 
+    pred_log = model.predict(X)[0]
 
-def throughput(batch, lat):
+    ml_latency = np.exp(pred_log) - 1e-6
 
-    if lat <= 0:
-        return 0.0
-
-    return batch / lat
-
-
-def util(arrival, thr):
-
-    return min(
-        100.0,
-        arrival / max(thr, 1e-6) * 100
+    # physics floor
+    floor = (
+        prompt_tokens / (700 * num_gpus)
+        + output_tokens / (350 * num_gpus)
+        + queue_depth / (80 * batch_size * num_gpus)
     )
 
+    latency = max(ml_latency, floor, 0.05)
 
-def hourly_cost(gpus, price):
-    return gpus * price
+    return latency
 
 
-# -----------------------------------
+def ttft(latency, prompt_tokens, batch_size):
+    return min(latency, latency * 0.35 + prompt_tokens / 6000 + batch_size * 0.02)
+
+
+def throughput(latency, batch_size):
+    if latency <= 0:
+        return 0
+    return batch_size / latency
+
+
+def utilization(arrival_rate, tp):
+    if tp <= 0:
+        return 100
+    return min(100, arrival_rate / tp * 100)
+
+
+def cost_hr(gpu_count, gpu_price):
+    return gpu_count * gpu_price
+
+
+def cost_per_request(gpu_count, gpu_price, tp):
+    if tp <= 0:
+        return 0
+    return (gpu_count * gpu_price) / (tp * 3600)
+
+
+def memory_pressure(batch_size, output_tokens):
+    return min(100, (batch_size * output_tokens) / 4096 * 100)
+
+
+def confidence(prompt_tokens, output_tokens, arrival_rate):
+    if prompt_tokens <= 2048 and output_tokens <= 1024 and arrival_rate <= 12:
+        return "High"
+    elif prompt_tokens <= 3072 and output_tokens <= 1536:
+        return "Medium"
+    return "Low"
+
+
+def recommended_queue_depth(
+    prompt_tokens,
+    output_tokens,
+    batch_size,
+    num_gpus,
+    arrival_rate,
+    sla,
+    with_queue
+):
+    best = 1
+
+    for q in range(1, 241):
+        lat = predict_latency(
+            prompt_tokens,
+            output_tokens,
+            q,
+            batch_size,
+            num_gpus,
+            arrival_rate,
+            with_queue
+        )
+
+        if lat <= sla:
+            best = q
+        else:
+            break
+
+    return best
+
+
+def find_best(
+    prompt_tokens,
+    output_tokens,
+    queue_depth,
+    arrival_rate,
+    gpu_price,
+    sla,
+    with_queue
+):
+
+    best = None
+
+    for g in [1, 2, 4, 8]:
+        for b in [1, 2, 4, 8]:
+
+            lat = predict_latency(
+                prompt_tokens,
+                output_tokens,
+                queue_depth,
+                b,
+                g,
+                arrival_rate,
+                with_queue
+            )
+
+            if lat <= sla:
+
+                c = cost_hr(g, gpu_price)
+
+                if best is None or c < best["cost"]:
+                    best = {
+                        "gpu": g,
+                        "batch": b,
+                        "latency": lat,
+                        "cost": c
+                    }
+
+    return best
+
+
+# -------------------------------------------------
+# HEADER
+# -------------------------------------------------
+st.title("LLM Serving Demo Dashboard")
+st.caption("Latency prediction, optimization, and infrastructure planning")
+
+# -------------------------------------------------
 # SIDEBAR
-# -----------------------------------
-st.sidebar.title("Controls")
+# -------------------------------------------------
+st.sidebar.header("Controls")
+
+preset = st.sidebar.selectbox(
+    "Preset Scenario",
+    [
+        "Custom",
+        "Light Load",
+        "Heavy Load",
+        "Cost Optimized",
+        "Low Latency"
+    ]
+)
+
+prompt_tokens = 512
+output_tokens = 256
+arrival_rate = 4.0
+queue_depth = 10
+gpu_count = 2
+batch_size = 4
+
+if preset == "Light Load":
+    prompt_tokens = 256
+    output_tokens = 128
+    arrival_rate = 1
+
+elif preset == "Heavy Load":
+    prompt_tokens = 2048
+    output_tokens = 1024
+    arrival_rate = 8
+    gpu_count = 2
+    batch_size = 8
+
+elif preset == "Cost Optimized":
+    gpu_count = 2
+    batch_size = 8
+
+elif preset == "Low Latency":
+    gpu_count = 8
+    batch_size = 1
 
 mode = st.sidebar.radio(
     "Prediction Mode",
     ["With Queue Depth", "Without Queue Depth"]
 )
 
-use_queue = mode == "With Queue Depth"
+with_queue = mode == "With Queue Depth"
 
-prompt_tokens = st.sidebar.selectbox(
+prompt_tokens = st.sidebar.slider(
     "Prompt Tokens",
-    [16,32,64,128,256,512,1024,2048,4096],
-    index=5
+    16, 4096, prompt_tokens,
+    help="Number of input tokens in the request."
 )
 
-output_tokens = st.sidebar.selectbox(
+output_tokens = st.sidebar.slider(
     "Output Tokens",
-    [16,32,64,128,256,512,1024],
-    index=4
+    16, 2048, output_tokens,
+    help="Number of generated output tokens."
 )
 
 arrival_rate = st.sidebar.slider(
     "Arrival Rate",
-    0.5, 24.0, 4.0, 0.5
+    0.5, 24.0, float(arrival_rate),
+    help="Requests arriving per second."
 )
 
 queue_depth = st.sidebar.slider(
     "Queue Depth",
-    1, 240, 20
+    1, 240, queue_depth,
+    help="Requests waiting in line."
 )
 
-num_gpus = st.sidebar.selectbox(
+gpu_count = st.sidebar.select_slider(
     "GPU Count",
-    GPU_OPTIONS,
-    index=1
+    [1, 2, 4, 8],
+    value=gpu_count
 )
 
-batch_size = st.sidebar.selectbox(
+batch_size = st.sidebar.select_slider(
     "Batch Size",
-    BATCH_OPTIONS,
-    index=2
+    [1, 2, 4, 8],
+    value=batch_size
 )
 
 sla = st.sidebar.slider(
-    "Target Latency SLA",
-    0.5, 15.0, 2.0, 0.5
+    "Target SLA (sec)",
+    0.5, 15.0, 2.0,
+    help="Maximum acceptable latency."
 )
 
 gpu_price = st.sidebar.slider(
     "GPU Cost €/hr",
-    0.5, 10.0, 2.0, 0.5
+    0.5, 8.0, 2.0
 )
 
-# -----------------------------------
-# CURRENT CONFIG
-# -----------------------------------
-model = model_q if use_queue else model_nq
+stress = st.sidebar.slider(
+    "Stress Test Arrival +%",
+    0, 100, 0,
+    help="Simulate extra traffic load."
+)
 
-if use_queue:
-    data = {
-        "prompt_tokens": prompt_tokens,
-        "output_tokens": output_tokens,
-        "queue_depth": queue_depth,
-        "batch_size": batch_size,
-        "num_gpus": num_gpus,
-        "arrival_rate": arrival_rate
-    }
-else:
-    data = {
-        "prompt_tokens": prompt_tokens,
-        "output_tokens": output_tokens,
-        "batch_size": batch_size,
-        "num_gpus": num_gpus,
-        "arrival_rate": arrival_rate
-    }
+arrival_rate *= (1 + stress / 100)
 
-lat = predict(model, data)
-first = ttft(lat, prompt_tokens, output_tokens)
-thr = throughput(batch_size, lat)
-u = util(arrival_rate, thr)
-cost = hourly_cost(num_gpus, gpu_price)
+# glossary
+with st.sidebar.expander("Glossary"):
+    st.markdown("""
+**Latency**: Total request time  
+**TTFT**: Time to First Token  
+**Throughput**: Requests/sec  
+**Utilization**: GPU busy %  
+**SLA**: Max acceptable latency  
+**Queue Depth**: Waiting requests
+""")
 
-# -----------------------------------
-# HEADER
-# -----------------------------------
-st.title("LLM Serving Demo Edition")
-st.write("Latency prediction, optimization, and infrastructure planning dashboard")
+# -------------------------------------------------
+# PREDICTION
+# -------------------------------------------------
+lat = predict_latency(
+    prompt_tokens,
+    output_tokens,
+    queue_depth,
+    batch_size,
+    gpu_count,
+    arrival_rate,
+    with_queue
+)
 
-# -----------------------------------
+tp = throughput(lat, batch_size)
+util = utilization(arrival_rate, tp)
+first = ttft(lat, prompt_tokens, batch_size)
+hourly = cost_hr(gpu_count, gpu_price)
+per_req = cost_per_request(gpu_count, gpu_price, tp)
+mem = memory_pressure(batch_size, output_tokens)
+conf = confidence(prompt_tokens, output_tokens, arrival_rate)
+
+best = find_best(
+    prompt_tokens,
+    output_tokens,
+    queue_depth,
+    arrival_rate,
+    gpu_price,
+    sla,
+    with_queue
+)
+
+max_q = recommended_queue_depth(
+    prompt_tokens,
+    output_tokens,
+    batch_size,
+    gpu_count,
+    arrival_rate,
+    sla,
+    with_queue
+)
+
+# -------------------------------------------------
 # METRICS
-# -----------------------------------
-c1, c2, c3, c4, c5 = st.columns(5)
+# -------------------------------------------------
+c1, c2, c3 = st.columns(3)
 
-c1.metric("Latency", f"{lat:.3f}s")
-c2.metric("TTFT", f"{first:.3f}s")
-c3.metric("Throughput", f"{thr:.3f}")
-c4.metric("Utilization", f"{u:.1f}%")
-c5.metric("Hourly Cost", f"€{cost:.2f}")
+with c1:
+    st.metric("Latency", f"{lat:.3f}s",
+              help="Total request completion time.")
+    st.metric("TTFT", f"{first:.3f}s",
+              help="Time until first token.")
 
-# -----------------------------------
-# HEALTH
-# -----------------------------------
-if u < 60:
-    st.success("Healthy cluster")
-elif u < 90:
-    st.warning("Moderate load")
+with c2:
+    st.metric("Throughput", f"{tp:.3f}",
+              help="Requests served per second.")
+    st.metric("Utilization", f"{util:.1f}%",
+              help="GPU busy percentage.")
+
+with c3:
+    st.metric("Hourly Cost", f"€{hourly:.2f}")
+    st.metric("Cost / Request", f"€{per_req:.4f}",
+              help="Average serving cost per request.")
+
+# -------------------------------------------------
+# EXTRA METRICS
+# -------------------------------------------------
+st.progress(mem / 100)
+st.caption(f"Memory Pressure: {mem:.1f}% (high values risk OOM)")
+
+st.info(
+    f"Recommended Max Queue Depth: {max_q} "
+    f"(largest safe queue before SLA breach)"
+)
+
+# -------------------------------------------------
+# SUMMARY
+# -------------------------------------------------
+if util > 95:
+    st.warning(
+        f"System overloaded. Arrival {arrival_rate:.1f} > capacity {tp:.2f}. "
+        f"Latency may grow quickly."
+    )
+
+elif lat > sla:
+    st.warning(
+        f"Latency {lat:.2f}s exceeds SLA {sla:.2f}s. "
+        f"Consider more GPUs."
+    )
+
 else:
-    st.error("Near saturation")
+    st.success(
+        f"Healthy system. Latency {lat:.2f}s meets SLA "
+        f"with {util:.1f}% utilization."
+    )
 
-# -----------------------------------
-# AUTO GPU + BATCH OPTIMIZER
-# -----------------------------------
+# -------------------------------------------------
+# CONFIDENCE
+# -------------------------------------------------
+if conf == "High":
+    st.success("Prediction Confidence: High")
+
+elif conf == "Medium":
+    st.warning("Prediction Confidence: Medium")
+
+else:
+    st.error("Prediction Confidence: Low")
+
+st.caption(
+    "Prediction error: 26.49% MAPE on unseen hold-out data. "
+    "Use as planning guidance, not exact guarantee."
+)
+
+# -------------------------------------------------
+# OPTIMIZER
+# -------------------------------------------------
 st.subheader("Optimization Engine")
 
-best = None
-
-for g in GPU_OPTIONS:
-    for b in BATCH_OPTIONS:
-
-        if use_queue:
-            d = {
-                "prompt_tokens": prompt_tokens,
-                "output_tokens": output_tokens,
-                "queue_depth": queue_depth,
-                "batch_size": b,
-                "num_gpus": g,
-                "arrival_rate": arrival_rate
-            }
-        else:
-            d = {
-                "prompt_tokens": prompt_tokens,
-                "output_tokens": output_tokens,
-                "batch_size": b,
-                "num_gpus": g,
-                "arrival_rate": arrival_rate
-            }
-
-        l = predict(model, d)
-
-        if l <= sla:
-
-            c = hourly_cost(g, gpu_price)
-
-            if best is None or c < best["cost"]:
-                best = {
-                    "gpu": g,
-                    "batch": b,
-                    "lat": l,
-                    "cost": c
-                }
+with st.expander("How Optimizer Works"):
+    st.write(
+        "Searches GPU counts [1,2,4,8] and "
+        "batch sizes [1,2,4,8]. "
+        "Chooses cheapest setup meeting SLA."
+    )
 
 if best:
 
-    r1, r2, r3, r4 = st.columns(4)
+    st.success(
+        f"Recommended: {best['gpu']} GPU(s), "
+        f"Batch {best['batch']} → "
+        f"{best['latency']:.2f}s, "
+        f"€{best['cost']:.2f}/hr"
+    )
 
-    r1.metric("Best GPUs", best["gpu"])
-    r2.metric("Best Batch", best["batch"])
-    r3.metric("Expected Latency", f"{best['lat']:.3f}s")
-    r4.metric("Cheapest Cost", f"€{best['cost']:.2f}/hr")
+    compare = pd.DataFrame({
+        "Metric": ["GPUs", "Batch", "Latency", "Cost/hr"],
+        "Current": [
+            gpu_count,
+            batch_size,
+            f"{lat:.2f}s",
+            f"€{hourly:.2f}"
+        ],
+        "Recommended": [
+            best["gpu"],
+            best["batch"],
+            f"{best['latency']:.2f}s",
+            f"€{best['cost']:.2f}"
+        ]
+    })
+
+    st.table(compare)
 
 else:
-    st.error("No configuration meets SLA")
+    st.error("No configuration meets SLA.")
 
-# -----------------------------------
-# LIVE CHARTS
-# -----------------------------------
-st.subheader("Live Charts")
+# -------------------------------------------------
+# EXPORT
+# -------------------------------------------------
+st.subheader("Export Scenario")
 
-# GPU chart
-gpu_rows = []
+payload = {
+    "prompt_tokens": prompt_tokens,
+    "output_tokens": output_tokens,
+    "arrival_rate": arrival_rate,
+    "queue_depth": queue_depth,
+    "gpu_count": gpu_count,
+    "batch_size": batch_size,
+    "latency": lat,
+    "throughput": tp,
+    "utilization": util
+}
 
-for g in GPU_OPTIONS:
-
-    if use_queue:
-        d = {
-            "prompt_tokens": prompt_tokens,
-            "output_tokens": output_tokens,
-            "queue_depth": queue_depth,
-            "batch_size": batch_size,
-            "num_gpus": g,
-            "arrival_rate": arrival_rate
-        }
-    else:
-        d = {
-            "prompt_tokens": prompt_tokens,
-            "output_tokens": output_tokens,
-            "batch_size": batch_size,
-            "num_gpus": g,
-            "arrival_rate": arrival_rate
-        }
-
-    l = predict(model, d)
-
-    gpu_rows.append({
-        "GPUs": g,
-        "Latency": l
-    })
-
-df_gpu = pd.DataFrame(gpu_rows)
-
-fig1 = px.line(
-    df_gpu,
-    x="GPUs",
-    y="Latency",
-    markers=True,
-    title="Latency vs GPU Count"
+st.download_button(
+    "Download Scenario JSON",
+    data=json.dumps(payload, indent=2),
+    file_name="scenario.json",
+    mime="application/json"
 )
 
-st.plotly_chart(fig1, use_container_width=True)
+# -------------------------------------------------
+# EXPLAINER
+# -------------------------------------------------
+with st.expander("Explain This Dashboard"):
 
-# Batch chart
-batch_rows = []
+    st.markdown("""
+### Metrics
 
-for b in BATCH_OPTIONS:
+- **Latency**: Total request time  
+- **TTFT**: Time to first token  
+- **Throughput**: Requests completed per second  
+- **Utilization**: GPU busy percentage  
 
-    if use_queue:
-        d = {
-            "prompt_tokens": prompt_tokens,
-            "output_tokens": output_tokens,
-            "queue_depth": queue_depth,
-            "batch_size": b,
-            "num_gpus": num_gpus,
-            "arrival_rate": arrival_rate
-        }
-    else:
-        d = {
-            "prompt_tokens": prompt_tokens,
-            "output_tokens": output_tokens,
-            "batch_size": b,
-            "num_gpus": num_gpus,
-            "arrival_rate": arrival_rate
-        }
+### Optimizer
 
-    l = predict(model, d)
+Finds cheapest GPU + batch combination meeting SLA.
 
-    batch_rows.append({
-        "Batch": b,
-        "Throughput": throughput(b, l)
-    })
+### Confidence
 
-df_batch = pd.DataFrame(batch_rows)
+Higher confidence means inputs are closer to training range.
 
-fig2 = px.bar(
-    df_batch,
-    x="Batch",
-    y="Throughput",
-    title="Throughput vs Batch Size"
-)
+### Model Quality
 
-st.plotly_chart(fig2, use_container_width=True)
+Validated on unseen test data:
+
+- MAE: 13.69 sec  
+- RMSE: 61.76 sec  
+- MAPE: 26.49%
+""")

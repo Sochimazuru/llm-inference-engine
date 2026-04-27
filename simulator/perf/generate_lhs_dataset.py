@@ -1,170 +1,352 @@
+# simulator/perf/generate_large_dataset.py
+
+"""
+Phase 1B.3C LHS Large Scenario Dataset Generator
+
+Purpose
+-------
+Generate 500 balanced simulator samples using
+Latin Hypercube Sampling for surrogate modeling.
+
+Outputs
+-------
+results/large_validation_dataset.csv
+
+Usage
+-----
+python -m simulator.perf.generate_large_dataset
+"""
+
 import os
-import math
+import csv
+import simpy
 import random
-import pandas as pd
 
 from scipy.stats import qmc
 
-from simulator.engine.server import LLMServer
+from simulator.engine.server import (
+    MultiGPUServer
+)
+
+from simulator.scheduler.fifo import (
+    FIFOScheduler
+)
+
+from simulator.workloads.generator import (
+    generate_requests
+)
 
 
-OUT_FILE = "results/lhs_dataset.csv"
-N_SAMPLES = 500
+OUT_FILE = (
+    "results/"
+    "large_validation_dataset.csv"
+)
+
+NUM_SAMPLES = 500
 SEED = 42
 
 
 # -----------------------------------
-# Search space
+# request arrival helper
 # -----------------------------------
+def arrive_later(
+    env,
+    cluster,
+    req
+):
+    yield env.timeout(
+        req.arrival_time
+    )
 
-PROMPT_MIN = 16
-PROMPT_MAX = 4096
-
-OUTPUT_MIN = 16
-OUTPUT_MAX = 1024
-
-QUEUE_MIN = 0
-QUEUE_MAX = 240
-
-BATCH_CHOICES = [1, 2, 4, 8]
-GPU_CHOICES = [1, 2, 4, 8]
-
-ARRIVAL_MIN = 0.5
-ARRIVAL_MAX = 24.0
+    cluster.add_request(req)
 
 
 # -----------------------------------
-# Helpers
+# one simulator run
 # -----------------------------------
+def run_scenario(
+    prompt_tokens,
+    output_tokens,
+    queue_depth,
+    batch_size,
+    num_gpus,
+    arrival_rate,
+    seed
+):
 
-def round_pow2(v, low, high):
-    vals = []
-    x = low
+    env = simpy.Environment()
 
-    while x <= high:
-        vals.append(x)
-        x *= 2
+    cluster = MultiGPUServer(
+        env=env,
+        scheduler_class=FIFOScheduler,
+        num_gpus=num_gpus,
+        max_batch_size=batch_size,
+        routing_policy="least_loaded"
+    )
 
-    return min(vals, key=lambda z: abs(z - v))
+    requests = generate_requests(
+        num_requests=queue_depth,
+        arrival_rate=arrival_rate,
+        seed=seed
+    )
 
+    for req in requests:
 
-def nearest_choice(v, choices):
-    return min(choices, key=lambda z: abs(z - v))
+        req.input_length = (
+            prompt_tokens
+        )
 
+        req.output_length = (
+            output_tokens
+        )
 
-def scale_linear(x, low, high):
-    return low + x * (high - low)
+        req.remaining_tokens = (
+            output_tokens
+        )
 
+        req.kv_cache_size = (
+            prompt_tokens * 2
+        )
 
-def scale_log2(x, low, high):
-    log_low = math.log2(low)
-    log_high = math.log2(high)
+    for req in requests:
 
-    val = 2 ** (log_low + x * (log_high - log_low))
-    return val
+        env.process(
+            arrive_later(
+                env,
+                cluster,
+                req
+            )
+        )
+
+    env.run()
+
+    stats = (
+        cluster.compute_cluster_metrics()
+    )
+
+    return stats
 
 
 # -----------------------------------
-# Main
+# LHS config builder
 # -----------------------------------
+def build_lhs_configs(n):
 
+    sampler = qmc.LatinHypercube(
+        d=6,
+        seed=SEED
+    )
+
+    samples = sampler.random(n=n)
+
+    prompt_choices = [
+        16, 32, 64, 128,
+        256, 512, 1024,
+        2048, 4096
+    ]
+
+    output_choices = [
+        16, 32, 64, 128,
+        256, 512, 1024
+    ]
+
+    queue_choices = [
+        10, 20, 40, 80
+    ]
+
+    batch_choices = [
+        1, 2, 4, 8
+    ]
+
+    gpu_choices = [
+        1, 2, 4, 8
+    ]
+
+    arrival_choices = [
+        0.5, 1.0, 2.0,
+        4.0, 8.0
+    ]
+
+    def pick(v, arr):
+
+        idx = min(
+            int(v * len(arr)),
+            len(arr) - 1
+        )
+
+        return arr[idx]
+
+    configs = []
+
+    for row in samples:
+
+        configs.append({
+
+            "prompt_tokens":
+                pick(
+                    row[0],
+                    prompt_choices
+                ),
+
+            "output_tokens":
+                pick(
+                    row[1],
+                    output_choices
+                ),
+
+            "queue_depth":
+                pick(
+                    row[2],
+                    queue_choices
+                ),
+
+            "batch_size":
+                pick(
+                    row[3],
+                    batch_choices
+                ),
+
+            "num_gpus":
+                pick(
+                    row[4],
+                    gpu_choices
+                ),
+
+            "arrival_rate":
+                pick(
+                    row[5],
+                    arrival_choices
+                )
+        })
+
+    return configs
+
+
+# -----------------------------------
+# main
+# -----------------------------------
 def main():
 
     random.seed(SEED)
 
-    print("Generating LHS dataset...")
-
-    sampler = qmc.LatinHypercube(d=6, seed=SEED)
-    samples = sampler.random(n=N_SAMPLES)
+    os.makedirs(
+        "results",
+        exist_ok=True
+    )
 
     rows = []
 
-    for i, row in enumerate(samples, start=1):
+    print(
+        "\nGenerating LHS dataset..."
+    )
 
-        # Continuous sample in [0,1]
-        s1, s2, s3, s4, s5, s6 = row
+    configs = build_lhs_configs(
+        NUM_SAMPLES
+    )
 
-        prompt = round_pow2(
-            scale_log2(s1, PROMPT_MIN, PROMPT_MAX),
-            PROMPT_MIN,
-            PROMPT_MAX
-        )
-
-        output = round_pow2(
-            scale_log2(s2, OUTPUT_MIN, OUTPUT_MAX),
-            OUTPUT_MIN,
-            OUTPUT_MAX
-        )
-
-        queue_depth = int(
-            round(scale_linear(s3, QUEUE_MIN, QUEUE_MAX))
-        )
-
-        batch_size = nearest_choice(
-            scale_linear(s4, 1, 8),
-            BATCH_CHOICES
-        )
-
-        num_gpus = nearest_choice(
-            scale_linear(s5, 1, 8),
-            GPU_CHOICES
-        )
-
-        arrival_rate = round(
-            scale_linear(s6, ARRIVAL_MIN, ARRIVAL_MAX),
-            2
-        )
+    for i, cfg in enumerate(configs):
 
         print(
-            f"Run {i}/{N_SAMPLES} | "
-            f"P={prompt} O={output} "
-            f"Q={queue_depth} "
-            f"B={batch_size} "
-            f"G={num_gpus} "
-            f"A={arrival_rate}"
+            f"Run {i+1}/{NUM_SAMPLES} | "
+            f"P={cfg['prompt_tokens']} "
+            f"O={cfg['output_tokens']} "
+            f"Q={cfg['queue_depth']} "
+            f"B={cfg['batch_size']} "
+            f"G={cfg['num_gpus']} "
+            f"A={cfg['arrival_rate']}"
         )
 
-        # --------------------------------
-        # Run simulator
-        # --------------------------------
+        try:
 
-        server = LLMServer(
-            num_gpus=num_gpus,
-            batch_size=batch_size
+            stats = run_scenario(
+                prompt_tokens=cfg[
+                    "prompt_tokens"
+                ],
+                output_tokens=cfg[
+                    "output_tokens"
+                ],
+                queue_depth=cfg[
+                    "queue_depth"
+                ],
+                batch_size=cfg[
+                    "batch_size"
+                ],
+                num_gpus=cfg[
+                    "num_gpus"
+                ],
+                arrival_rate=cfg[
+                    "arrival_rate"
+                ],
+                seed=SEED + i
+            )
+
+            row = {
+
+                "scenario_id":
+                    i + 1,
+
+                **cfg,
+
+                "sim_ttft":
+                    stats[
+                        "avg_ttft"
+                    ],
+
+                "sim_latency":
+                    stats[
+                        "avg_latency"
+                    ],
+
+                "sim_throughput":
+                    stats[
+                        "throughput"
+                    ]
+            }
+
+            rows.append(row)
+
+        except Exception as e:
+
+            print(
+                f"Failed run {i+1}: {e}"
+            )
+
+    if not rows:
+
+        print(
+            "No rows generated."
         )
 
-        result = server.run_workload(
-            prompt_tokens=prompt,
-            output_tokens=output,
-            queue_depth=queue_depth,
-            arrival_rate=arrival_rate
+        return
+
+    cols = list(
+        rows[0].keys()
+    )
+
+    with open(
+        OUT_FILE,
+        "w",
+        newline="",
+        encoding="utf-8"
+    ) as f:
+
+        writer = csv.DictWriter(
+            f,
+            fieldnames=cols
         )
 
-        rows.append({
+        writer.writeheader()
 
-            "scenario_id": i,
+        for r in rows:
+            writer.writerow(r)
 
-            "prompt_tokens": prompt,
-            "output_tokens": output,
-            "queue_depth": queue_depth,
-            "batch_size": batch_size,
-            "num_gpus": num_gpus,
-            "arrival_rate": arrival_rate,
+    print(
+        f"\nSaved -> {OUT_FILE}"
+    )
 
-            "sim_ttft": result["avg_ttft"],
-            "sim_latency": result["avg_latency"],
-            "sim_throughput": result["throughput"]
-
-        })
-
-    df = pd.DataFrame(rows)
-
-    os.makedirs("results", exist_ok=True)
-
-    df.to_csv(OUT_FILE, index=False)
-
-    print(f"\nSaved -> {OUT_FILE}")
-    print(f"Rows: {len(df)}")
+    print(
+        f"Rows: {len(rows)}"
+    )
 
 
 if __name__ == "__main__":

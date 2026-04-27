@@ -1,3 +1,5 @@
+# simulator/perf/train_gbt_log_surrogate.py
+
 import os
 import math
 import joblib
@@ -10,6 +12,9 @@ from sklearn.metrics import mean_absolute_error
 from sklearn.metrics import mean_squared_error
 
 
+# -----------------------------------
+# paths
+# -----------------------------------
 DATA_FILE = "results/large_validation_dataset.csv"
 MODEL_DIR = "models"
 
@@ -27,14 +32,12 @@ EPS = 1e-6
 
 
 # -----------------------------------
-# Metrics
+# metrics
 # -----------------------------------
 def safe_mape(y, p):
-
     vals = []
 
     for a, b in zip(y, p):
-
         if a > 1e-9:
             vals.append(
                 abs((a - b) / a)
@@ -47,11 +50,9 @@ def safe_mape(y, p):
 
 
 def robust_mape(y, p, threshold=0.1):
-
     vals = []
 
     for a, b in zip(y, p):
-
         if a > threshold:
             vals.append(
                 abs((a - b) / a)
@@ -64,7 +65,6 @@ def robust_mape(y, p, threshold=0.1):
 
 
 def evaluate(name, y_true, pred):
-
     mae = mean_absolute_error(
         y_true,
         pred
@@ -84,8 +84,7 @@ def evaluate(name, y_true, pred):
 
     rmape = robust_mape(
         y_true,
-        pred,
-        threshold=0.1
+        pred
     )
 
     print(f"\n===== {name} =====")
@@ -96,16 +95,51 @@ def evaluate(name, y_true, pred):
 
 
 # -----------------------------------
-# Train helper
+# engineered features
+# -----------------------------------
+def add_features(df):
+    df = df.copy()
+
+    df["total_tokens"] = (
+        df["prompt_tokens"] +
+        df["output_tokens"]
+    )
+
+    df["tokens_per_gpu"] = (
+        df["total_tokens"] /
+        df["num_gpus"]
+    )
+
+    df["load_per_gpu"] = (
+        df["arrival_rate"] /
+        df["num_gpus"]
+    )
+
+    df["queue_per_batch"] = (
+        df["queue_depth"] /
+        df["batch_size"]
+    )
+
+    df["gpu_batch_capacity"] = (
+        df["num_gpus"] *
+        df["batch_size"]
+    )
+
+    df["output_per_batch"] = (
+        df["output_tokens"] /
+        df["batch_size"]
+    )
+
+    return df
+
+
+# -----------------------------------
+# train helper
 # -----------------------------------
 def train_model(df, features):
-
     X = df[features]
     y = df["sim_latency"].values
-
-    y_log = np.log(
-        y + EPS
-    )
+    y_log = np.log(y + EPS)
 
     X_train, X_test, y_train, y_test = train_test_split(
         X,
@@ -115,145 +149,104 @@ def train_model(df, features):
     )
 
     model = GradientBoostingRegressor(
-        n_estimators=200,
+        n_estimators=300,
         learning_rate=0.05,
-        max_depth=3,
+        max_depth=4,
         subsample=0.8,
         random_state=42
     )
 
-    model.fit(
-        X_train,
-        y_train
-    )
+    model.fit(X_train, y_train)
 
-    pred_log = model.predict(
-        X_test
-    )
+    pred_log = model.predict(X_test)
+    pred = np.exp(pred_log) - EPS
+    true_vals = np.exp(y_test) - EPS
+    pred = np.maximum(pred, 0.0)
 
-    pred = np.exp(
-        pred_log
-    ) - EPS
-
-    true_vals = np.exp(
-        y_test
-    ) - EPS
-
-    pred = np.maximum(
-        pred,
-        0.0
-    )
-
-    return (
-        model,
-        true_vals,
-        pred
-    )
+    return model, true_vals, pred
 
 
 # -----------------------------------
 # main
 # -----------------------------------
 def main():
+    print("Loading dataset...")
+    df = pd.read_csv(DATA_FILE)
 
-    print(
-        "Loading dataset..."
-    )
+    print(f"Rows before cleaning: {len(df)}")
 
-    df = pd.read_csv(
-        DATA_FILE
-    )
+    # -----------------------------------
+    # CLEAN LABELS
+    # -----------------------------------
+    df = df[
+        (df["sim_latency"] > 0.05) &
+        (df["sim_latency"] < 1000)
+    ].copy()
 
-    os.makedirs(
-        MODEL_DIR,
-        exist_ok=True
-    )
+    print(f"Rows after cleaning : {len(df)}")
+    print("\nCleaned latency stats:")
+    print(df["sim_latency"].describe())
 
-    # -------------------------
-    # Model A (with queue)
-    # -------------------------
+    # -----------------------------------
+    # FEATURES
+    # -----------------------------------
+    df = add_features(df)
+
+    os.makedirs(MODEL_DIR, exist_ok=True)
+
+    # -----------------------------------
+    # MODEL A WITH QUEUE
+    # -----------------------------------
     features_a = [
-
         "prompt_tokens",
         "output_tokens",
         "queue_depth",
         "batch_size",
         "num_gpus",
-        "arrival_rate"
+        "arrival_rate",
+        "total_tokens",
+        "tokens_per_gpu",
+        "load_per_gpu",
+        "queue_per_batch",
+        "gpu_batch_capacity",
+        "output_per_batch"
     ]
 
-    model_a, y_a, p_a = train_model(
-        df,
-        features_a
-    )
+    model_a, y_a, p_a = train_model(df, features_a)
+    evaluate("MODEL A (WITH QUEUE)", y_a, p_a)
 
-    evaluate(
-        "MODEL A (WITH QUEUE)",
-        y_a,
-        p_a
-    )
+    print("\nFeature Importance:")
+    for f, v in zip(features_a, model_a.feature_importances_):
+        print(f"{f:20s} {v:.4f}")
 
-    print(
-        "\nFeature Importance:"
-    )
+    joblib.dump(model_a, MODEL_A)
 
-    for f, v in zip(
-        features_a,
-        model_a.feature_importances_
-    ):
-        print(
-            f"{f:15s} {v:.4f}"
-        )
-
-    joblib.dump(
-        model_a,
-        MODEL_A
-    )
-
-    # -------------------------
-    # Model B (no queue)
-    # -------------------------
+    # -----------------------------------
+    # MODEL B NO QUEUE
+    # -----------------------------------
     features_b = [
-
         "prompt_tokens",
         "output_tokens",
         "batch_size",
         "num_gpus",
-        "arrival_rate"
+        "arrival_rate",
+        "total_tokens",
+        "tokens_per_gpu",
+        "load_per_gpu",
+        "gpu_batch_capacity",
+        "output_per_batch"
     ]
 
-    model_b, y_b, p_b = train_model(
-        df,
-        features_b
-    )
+    model_b, y_b, p_b = train_model(df, features_b)
+    evaluate("MODEL B (NO QUEUE)", y_b, p_b)
 
-    evaluate(
-        "MODEL B (NO QUEUE)",
-        y_b,
-        p_b
-    )
+    print("\nFeature Importance:")
+    for f, v in zip(features_b, model_b.feature_importances_):
+        print(f"{f:20s} {v:.4f}")
 
-    print(
-        "\nFeature Importance:"
-    )
+    joblib.dump(model_b, MODEL_B)
 
-    for f, v in zip(
-        features_b,
-        model_b.feature_importances_
-    ):
-        print(
-            f"{f:15s} {v:.4f}"
-        )
-
-    joblib.dump(
-        model_b,
-        MODEL_B
-    )
-
-    print(
-        "\nSaved models:"
-    )
-
+    print("\nSaved models:")
     print(MODEL_A)
     print(MODEL_B)
 

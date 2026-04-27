@@ -1,11 +1,11 @@
 # simulator/perf/generate_large_dataset.py
 
 """
-Phase 1B.3C LHS Large Scenario Dataset Generator
+Phase Final Retrain Dataset Generator
 
 Purpose
 -------
-Generate 500 balanced simulator samples using
+Generate 1500 balanced simulator samples using
 Latin Hypercube Sampling for surrogate modeling.
 
 Outputs
@@ -42,7 +42,7 @@ OUT_FILE = (
     "large_validation_dataset.csv"
 )
 
-NUM_SAMPLES = 500
+NUM_SAMPLES = 1500
 SEED = 42
 
 
@@ -147,11 +147,13 @@ def build_lhs_configs(n):
 
     output_choices = [
         16, 32, 64, 128,
-        256, 512, 1024
+        256, 512, 1024,
+        2048
     ]
 
     queue_choices = [
-        10, 20, 40, 80
+        5, 10, 20, 40,
+        80, 160, 240
     ]
 
     batch_choices = [
@@ -163,8 +165,8 @@ def build_lhs_configs(n):
     ]
 
     arrival_choices = [
-        0.5, 1.0, 2.0,
-        4.0, 8.0
+        0.5, 1.0, 2.0, 4.0,
+        8.0, 12.0, 16.0, 24.0
     ]
 
     def pick(v, arr):
@@ -237,7 +239,7 @@ def main():
     rows = []
 
     print(
-        "\nGenerating LHS dataset..."
+        "\nGenerating 1500 LHS simulator samples..."
     )
 
     configs = build_lhs_configs(
